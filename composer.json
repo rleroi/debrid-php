@@ -1,6 +1,6 @@
 {
   "name": "rleroi/debrid",
-  "description": "A PHP library for interacting with multiple debrid services (Real-Debrid, AllDebrid, Premiumize, TorBox, DebridLink) to download and stream torrent content with a unified API.",
+  "description": "A PHP library for interacting with multiple debrid services (Real-Debrid, AllDebrid, Premiumize, TorBox, Debrid-Link, EasyDebrid) to download and stream torrent content with a unified API.",
   "type": "library",
   "license": "MIT",
   "keywords": [
@@ -10,6 +10,7 @@
     "premiumize",
     "torbox",
     "debridlink",
+    "easydebrid",
     "torrent",
     "download",
     "streaming",
@@ -35,7 +36,7 @@
     }
   ],
   "require": {
-    "php": "^8.0",
+    "php": "^8.1",
     "guzzlehttp/guzzle": "^7.9"
   },
   "require-dev": {
@@ -56,8 +57,8 @@
   "scripts": {
     "test": "phpunit",
     "test:coverage": "phpunit --coverage-html coverage",
-    "stan": "phpstan analyse",
-    "stan:baseline": "phpstan analyse --generate-baseline",
+    "stan": "phpstan analyse --memory-limit=512M",
+    "stan:baseline": "phpstan analyse --memory-limit=512M --generate-baseline",
     "cs": "php-cs-fixer fix --dry-run --diff",
     "cs:fix": "php-cs-fixer fix"
   },

@@ -4,65 +4,29 @@ declare(strict_types=1);
 
 namespace RLeroi\Debrid\Mappers;
 
-use RLeroi\Debrid\Dtos\CacheCheckResult;
 use RLeroi\Debrid\Dtos\DebridFileDto;
-use RLeroi\Debrid\Dtos\DebridTorrent;
+use RLeroi\Debrid\Support\Arr;
 
 final class DebridLinkMapper implements MapperInterface
 {
+    /**
+     * Maps the files of a seedbox torrent (an entry of seedbox/list, or the value of seedbox/add).
+     */
     public function mapFiles(array $response): array
     {
-        // DebridLink torrents/check response format
-        if (!isset($response['data']['files'])) {
-            return [];
-        }
-
-        $files = [];
-        foreach ($response['data']['files'] as $file) {
-            $files[] = $this->mapFile($file);
-        }
-
-        return $files;
+        return array_map($this->mapFile(...), Arr::rows($response, 'files'));
     }
 
-    public function mapTorrent(string $magnet, array $response): ?DebridTorrent
-    {
-        // DebridLink torrents/check response format
-        if (!isset($response['data'])) {
-            return null;
-        }
-
-        $torrentData = $response['data'];
-
-        // Parse files
-        $files = [];
-        if (isset($torrentData['files'])) {
-            foreach ($torrentData['files'] as $file) {
-                $files[] = $this->mapFile($file);
-            }
-        }
-
-        return DebridTorrent::fromArray([
-            'id' => $torrentData['torrent_id'] ?? '',
-            'hash' => $torrentData['hash'] ?? '',
-            'name' => $torrentData['name'] ?? '',
-            'status' => $torrentData['status'] ?? '',
-            'size' => $torrentData['size'] ?? 0,
-            'files' => $files,
-            'magnet' => $magnet,
-            'upload_date' => $torrentData['created_at'] ?? null,
-            'completion_date' => $torrentData['completed_at'] ?? null,
-        ]);
-    }
-
+    /**
+     * Debrid-Link file format:
+     * {'id': 'abc', 'name': 'filename', 'size': size, 'downloadUrl': url, 'downloadPercent': 100}
+     */
     public function mapFile(array $fileData): DebridFileDto
     {
-        // DebridLink file format: {'path': 'filename', 'size': size, 'id': id}
         return new DebridFileDto(
-            path: $fileData['path'] ?? '',
-            size: (int) ($fileData['size'] ?? 0),
-            id: $fileData['id'] ?? null,
-            downloadLink: null, // DebridLink requires separate download call
+            path: ltrim(Arr::string($fileData, 'name') ?? '', '/'),
+            size: Arr::int($fileData, 'size') ?? 0,
+            data: $fileData,
         );
     }
 }

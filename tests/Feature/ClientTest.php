@@ -2,393 +2,244 @@
 
 declare(strict_types=1);
 
-namespace Tests\Feature;
+namespace RLeroi\Debrid\Tests\Feature;
 
 use InvalidArgumentException;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
 use RLeroi\Debrid\Client;
 use RLeroi\Debrid\Clients\AllDebridClient;
 use RLeroi\Debrid\Clients\ClientStrategy;
+use RLeroi\Debrid\Clients\DebridLinkClient;
+use RLeroi\Debrid\Clients\EasyDebridClient;
 use RLeroi\Debrid\Clients\PremiumizeClient;
 use RLeroi\Debrid\Clients\RealDebridClient;
+use RLeroi\Debrid\Clients\TorBoxClient;
 use RLeroi\Debrid\Dtos\DebridFileDto;
 use RLeroi\Debrid\Exceptions\DebridException;
 
 final class ClientTest extends TestCase
 {
+    private const TOKEN = 'test_token_123';
+    private const MAGNET = 'magnet:?xt=urn:btih:c9e15763f722f23e98a29decdfae341b98d53056';
+    private const PATH = 'test/file.mp4';
+
     private Client $client;
-    private string $testToken;
-    private string $testMagnet;
-    private string $testPath;
 
     protected function setUp(): void
     {
         $this->client = new Client();
-        $this->testToken = 'test_token_123';
-        $this->testMagnet = 'magnet:?xt=urn:btih:test_hash_123';
-        $this->testPath = 'test/file.mp4';
     }
 
-    public function testSetClientRealDebrid(): void
+    /**
+     * @return array<string, array{string, class-string<ClientStrategy>}>
+     */
+    public static function providers(): array
     {
-        $result = $this->client->setClientRealDebrid($this->testToken);
-
-        $this->assertSame($this->client, $result);
-        $this->assertInstanceOf(RealDebridClient::class, $this->getClientProperty($this->client, 'client'));
+        return [
+            'Real-Debrid' => ['setClientRealDebrid', RealDebridClient::class],
+            'Premiumize' => ['setClientPremiumize', PremiumizeClient::class],
+            'AllDebrid' => ['setClientAllDebrid', AllDebridClient::class],
+            'TorBox' => ['setClientTorBox', TorBoxClient::class],
+            'Debrid-Link' => ['setClientDebridLink', DebridLinkClient::class],
+            'EasyDebrid' => ['setClientEasyDebrid', EasyDebridClient::class],
+        ];
     }
 
-    public function testSetClientRealDebridWithoutToken(): void
+    /**
+     * @param class-string<ClientStrategy> $expected
+     */
+    #[DataProvider('providers')]
+    public function testSetClientWithToken(string $setter, string $expected): void
     {
-        $this->client->setToken($this->testToken);
-        $result = $this->client->setClientRealDebrid();
+        $result = $this->client->{$setter}(self::TOKEN);
 
         $this->assertSame($this->client, $result);
-        $this->assertInstanceOf(RealDebridClient::class, $this->getClientProperty($this->client, 'client'));
+        $this->assertInstanceOf($expected, $this->property('client'));
+        $this->assertSame(self::TOKEN, $this->property('token'));
     }
 
-    public function testSetClientPremiumize(): void
+    /**
+     * @param class-string<ClientStrategy> $expected
+     */
+    #[DataProvider('providers')]
+    public function testSetClientReusesTheTokenThatWasSetBefore(string $setter, string $expected): void
     {
-        $result = $this->client->setClientPremiumize($this->testToken);
+        $result = $this->client->setToken(self::TOKEN)->{$setter}();
 
         $this->assertSame($this->client, $result);
-        $this->assertInstanceOf(PremiumizeClient::class, $this->getClientProperty($this->client, 'client'));
-    }
-
-    public function testSetClientPremiumizeWithoutToken(): void
-    {
-        $this->client->setToken($this->testToken);
-        $result = $this->client->setClientPremiumize();
-
-        $this->assertSame($this->client, $result);
-        $this->assertInstanceOf(PremiumizeClient::class, $this->getClientProperty($this->client, 'client'));
-    }
-
-    public function testSetClientAllDebrid(): void
-    {
-        $result = $this->client->setClientAllDebrid($this->testToken);
-
-        $this->assertSame($this->client, $result);
-        $this->assertInstanceOf(AllDebridClient::class, $this->getClientProperty($this->client, 'client'));
-    }
-
-    public function testSetClientAllDebridWithoutToken(): void
-    {
-        $this->client->setToken($this->testToken);
-        $result = $this->client->setClientAllDebrid();
-
-        $this->assertSame($this->client, $result);
-        $this->assertInstanceOf(AllDebridClient::class, $this->getClientProperty($this->client, 'client'));
+        $this->assertInstanceOf($expected, $this->property('client'));
+        $this->assertSame(self::TOKEN, $this->property('token'));
     }
 
     public function testSetToken(): void
     {
-        $result = $this->client->setToken($this->testToken);
+        $result = $this->client->setToken(self::TOKEN);
 
         $this->assertSame($this->client, $result);
-        $this->assertEquals($this->testToken, $this->getClientProperty($this->client, 'token'));
+        $this->assertSame(self::TOKEN, $this->property('token'));
     }
 
     public function testSetTokenUpdatesExistingClient(): void
     {
-        $this->client->setClientRealDebrid('old_token');
-        $result = $this->client->setToken($this->testToken);
+        $strategy = $this->createMock(ClientStrategy::class);
+        $strategy->expects($this->once())->method('setToken')->with(self::TOKEN);
 
-        $this->assertSame($this->client, $result);
-        $this->assertEquals($this->testToken, $this->getClientProperty($this->client, 'token'));
+        $this->client->setClient($strategy)->setToken(self::TOKEN);
+
+        $this->assertSame(self::TOKEN, $this->property('token'));
     }
 
-    public function testGetCachedFilesThrowsExceptionWhenNoClient(): void
+    public function testSetTokenRejectsAnEmptyToken(): void
     {
         $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('No client provided');
+        $this->expectExceptionMessage('Token cannot be empty');
 
-        $this->client->getCachedFiles($this->testMagnet);
-    }
-
-    public function testGetCachedFilesThrowsExceptionWhenNoToken(): void
-    {
-        $this->client->setClientRealDebrid();
-
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('No token provided');
-
-        $this->client->getCachedFiles($this->testMagnet);
-    }
-
-    public function testGetCachedFilesWithRealDebrid(): void
-    {
-        $this->client->setClientRealDebrid($this->testToken);
-
-        // Mock the client to return test data
-        $mockClient = $this->createMock(ClientStrategy::class);
-        $expectedFiles = [
-            new DebridFileDto('test/file1.mp4', 1024, ['id' => '1']),
-            new DebridFileDto('test/file2.mp4', 2048, ['id' => '2']),
-        ];
-
-        $mockClient->expects($this->once())
-            ->method('getCachedFiles')
-            ->with($this->testMagnet)
-            ->willReturn($expectedFiles);
-
-        $this->setClientProperty($this->client, 'client', $mockClient);
-
-        $result = $this->client->getCachedFiles($this->testMagnet);
-
-        $this->assertSame($expectedFiles, $result);
-        $this->assertCount(2, $result);
-        $this->assertInstanceOf(DebridFileDto::class, $result[0]);
-    }
-
-    public function testIsFileCachedThrowsExceptionWhenNoClient(): void
-    {
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('No client provided');
-
-        $this->client->isFileCached($this->testMagnet, $this->testPath);
-    }
-
-    public function testIsFileCachedThrowsExceptionWhenNoToken(): void
-    {
-        $this->client->setClientRealDebrid();
-
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('No token provided');
-
-        $this->client->isFileCached($this->testMagnet, $this->testPath);
-    }
-
-    public function testIsFileCachedWithRealDebrid(): void
-    {
-        $this->client->setClientRealDebrid($this->testToken);
-
-        $mockClient = $this->createMock(ClientStrategy::class);
-        $mockClient->expects($this->once())
-            ->method('isFileCached')
-            ->with($this->testMagnet, $this->testPath)
-            ->willReturn(true);
-
-        $this->setClientProperty($this->client, 'client', $mockClient);
-
-        $result = $this->client->isFileCached($this->testMagnet, $this->testPath);
-
-        $this->assertTrue($result);
-    }
-
-    public function testIsFileCachedReturnsFalse(): void
-    {
-        $this->client->setClientRealDebrid($this->testToken);
-
-        $mockClient = $this->createMock(ClientStrategy::class);
-        $mockClient->expects($this->once())
-            ->method('isFileCached')
-            ->with($this->testMagnet, $this->testPath)
-            ->willReturn(false);
-
-        $this->setClientProperty($this->client, 'client', $mockClient);
-
-        $result = $this->client->isFileCached($this->testMagnet, $this->testPath);
-
-        $this->assertFalse($result);
-    }
-
-    public function testAddMagnetThrowsExceptionWhenNoClient(): void
-    {
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('No client provided');
-
-        $this->client->addMagnet($this->testMagnet);
-    }
-
-    public function testAddMagnetThrowsExceptionWhenNoToken(): void
-    {
-        $this->client->setClientRealDebrid();
-
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('No token provided');
-
-        $this->client->addMagnet($this->testMagnet);
-    }
-
-    public function testAddMagnetWithRealDebrid(): void
-    {
-        $this->client->setClientRealDebrid($this->testToken);
-
-        $mockClient = $this->createMock(ClientStrategy::class);
-        $expectedTorrentId = 'torrent_123';
-        
-        $mockClient->expects($this->once())
-            ->method('addMagnet')
-            ->with($this->testMagnet)
-            ->willReturn($expectedTorrentId);
-
-        $this->setClientProperty($this->client, 'client', $mockClient);
-
-        $result = $this->client->addMagnet($this->testMagnet);
-
-        $this->assertEquals($expectedTorrentId, $result);
-    }
-
-    public function testGetLinkThrowsExceptionWhenNoClient(): void
-    {
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('No client provided');
-
-        $this->client->getLink($this->testMagnet, $this->testPath);
-    }
-
-    public function testGetLinkThrowsExceptionWhenNoToken(): void
-    {
-        $this->client->setClientRealDebrid();
-
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('No token provided');
-
-        $this->client->getLink($this->testMagnet, $this->testPath);
-    }
-
-    public function testGetLinkWithRealDebrid(): void
-    {
-        $this->client->setClientRealDebrid($this->testToken);
-
-        $mockClient = $this->createMock(ClientStrategy::class);
-        $expectedLink = 'https://example.com/download/test_file.mp4';
-        
-        $mockClient->expects($this->once())
-            ->method('getLink')
-            ->with($this->testMagnet, $this->testPath)
-            ->willReturn($expectedLink);
-
-        $this->setClientProperty($this->client, 'client', $mockClient);
-
-        $result = $this->client->getLink($this->testMagnet, $this->testPath);
-
-        $this->assertEquals($expectedLink, $result);
-    }
-
-    public function testClientMethodsWithPremiumize(): void
-    {
-        $this->client->setClientPremiumize($this->testToken);
-
-        $mockClient = $this->createMock(ClientStrategy::class);
-        $expectedFiles = [new DebridFileDto('test/file.mp4', 1024, ['id' => '1'])];
-        $expectedLink = 'https://premiumize.me/download/test_file.mp4';
-        $expectedTorrentId = 'premiumize_torrent_123';
-
-        $mockClient->expects($this->once())
-            ->method('getCachedFiles')
-            ->with($this->testMagnet)
-            ->willReturn($expectedFiles);
-
-        $mockClient->expects($this->once())
-            ->method('isFileCached')
-            ->with($this->testMagnet, $this->testPath)
-            ->willReturn(true);
-
-        $mockClient->expects($this->once())
-            ->method('addMagnet')
-            ->with($this->testMagnet)
-            ->willReturn($expectedTorrentId);
-
-        $mockClient->expects($this->once())
-            ->method('getLink')
-            ->with($this->testMagnet, $this->testPath)
-            ->willReturn($expectedLink);
-
-        $this->setClientProperty($this->client, 'client', $mockClient);
-
-        $this->assertSame($expectedFiles, $this->client->getCachedFiles($this->testMagnet));
-        $this->assertTrue($this->client->isFileCached($this->testMagnet, $this->testPath));
-        $this->assertEquals($expectedTorrentId, $this->client->addMagnet($this->testMagnet));
-        $this->assertEquals($expectedLink, $this->client->getLink($this->testMagnet, $this->testPath));
-    }
-
-    public function testClientMethodsWithAllDebrid(): void
-    {
-        $this->client->setClientAllDebrid($this->testToken);
-
-        $mockClient = $this->createMock(ClientStrategy::class);
-        $expectedFiles = [new DebridFileDto('test/file.mp4', 1024, ['id' => '1'])];
-        $expectedLink = 'https://alldebrid.com/download/test_file.mp4';
-        $expectedTorrentId = 'alldebrid_torrent_123';
-
-        $mockClient->expects($this->once())
-            ->method('getCachedFiles')
-            ->with($this->testMagnet)
-            ->willReturn($expectedFiles);
-
-        $mockClient->expects($this->once())
-            ->method('isFileCached')
-            ->with($this->testMagnet, $this->testPath)
-            ->willReturn(true);
-
-        $mockClient->expects($this->once())
-            ->method('addMagnet')
-            ->with($this->testMagnet)
-            ->willReturn($expectedTorrentId);
-
-        $mockClient->expects($this->once())
-            ->method('getLink')
-            ->with($this->testMagnet, $this->testPath)
-            ->willReturn($expectedLink);
-
-        $this->setClientProperty($this->client, 'client', $mockClient);
-
-        $this->assertSame($expectedFiles, $this->client->getCachedFiles($this->testMagnet));
-        $this->assertTrue($this->client->isFileCached($this->testMagnet, $this->testPath));
-        $this->assertEquals($expectedTorrentId, $this->client->addMagnet($this->testMagnet));
-        $this->assertEquals($expectedLink, $this->client->getLink($this->testMagnet, $this->testPath));
+        $this->client->setToken('');
     }
 
     public function testMethodChaining(): void
     {
         $result = $this->client
-            ->setToken($this->testToken)
+            ->setToken(self::TOKEN)
             ->setClientRealDebrid()
             ->setToken('new_token');
 
         $this->assertSame($this->client, $result);
-        $this->assertEquals('new_token', $this->getClientProperty($this->client, 'token'));
+        $this->assertSame('new_token', $this->property('token'));
+    }
+
+    /**
+     * @return array<string, array{string, list<string>}>
+     */
+    public static function calls(): array
+    {
+        return [
+            'getCachedFiles' => ['getCachedFiles', [self::MAGNET]],
+            'isFileCached' => ['isFileCached', [self::MAGNET, self::PATH]],
+            'addMagnet' => ['addMagnet', [self::MAGNET]],
+            'getLink' => ['getLink', [self::MAGNET, self::PATH]],
+        ];
+    }
+
+    /**
+     * @param list<string> $arguments
+     */
+    #[DataProvider('calls')]
+    public function testThrowsExceptionWhenNoClient(string $method, array $arguments): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('No client provided');
+
+        $this->client->{$method}(...$arguments);
+    }
+
+    /**
+     * @param list<string> $arguments
+     */
+    #[DataProvider('calls')]
+    public function testThrowsExceptionWhenNoToken(string $method, array $arguments): void
+    {
+        $this->client->setClientRealDebrid();
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('No token provided');
+
+        $this->client->{$method}(...$arguments);
+    }
+
+    public function testGetCachedFiles(): void
+    {
+        $expectedFiles = [
+            new DebridFileDto('test/file1.mp4', 1024, ['id' => '1']),
+            new DebridFileDto('test/file2.mp4', 2048, ['id' => '2']),
+        ];
+        $this->strategy()->expects($this->once())
+            ->method('getCachedFiles')
+            ->with(self::MAGNET)
+            ->willReturn($expectedFiles);
+
+        $this->assertSame($expectedFiles, $this->client->getCachedFiles(self::MAGNET));
+    }
+
+    #[DataProvider('booleans')]
+    public function testIsFileCached(bool $cached): void
+    {
+        $this->strategy()->expects($this->once())
+            ->method('isFileCached')
+            ->with(self::MAGNET, self::PATH)
+            ->willReturn($cached);
+
+        $this->assertSame($cached, $this->client->isFileCached(self::MAGNET, self::PATH));
+    }
+
+    /**
+     * @return array<string, array{bool}>
+     */
+    public static function booleans(): array
+    {
+        return ['cached' => [true], 'not cached' => [false]];
+    }
+
+    public function testAddMagnet(): void
+    {
+        $this->strategy()->expects($this->once())
+            ->method('addMagnet')
+            ->with(self::MAGNET)
+            ->willReturn('torrent_123');
+
+        $this->assertSame('torrent_123', $this->client->addMagnet(self::MAGNET));
+    }
+
+    public function testGetLink(): void
+    {
+        $this->strategy()->expects($this->once())
+            ->method('getLink')
+            ->with(self::MAGNET, self::PATH)
+            ->willReturn('https://example.com/download/test_file.mp4');
+
+        $this->assertSame(
+            'https://example.com/download/test_file.mp4',
+            $this->client->getLink(self::MAGNET, self::PATH),
+        );
+    }
+
+    public function testACustomClientBringsItsOwnToken(): void
+    {
+        $this->strategy()->method('addMagnet')->willReturn('torrent_123');
+
+        $this->assertNull($this->property('token'));
+        $this->assertSame('torrent_123', $this->client->addMagnet(self::MAGNET));
     }
 
     public function testDebridExceptionPropagation(): void
     {
-        $this->client->setClientRealDebrid($this->testToken);
-
-        $mockClient = $this->createMock(ClientStrategy::class);
-        $mockClient->expects($this->once())
+        $this->strategy()->expects($this->once())
             ->method('getCachedFiles')
-            ->with($this->testMagnet)
+            ->with(self::MAGNET)
             ->willThrowException(new DebridException('API Error'));
-
-        $this->setClientProperty($this->client, 'client', $mockClient);
 
         $this->expectException(DebridException::class);
         $this->expectExceptionMessage('API Error');
 
-        $this->client->getCachedFiles($this->testMagnet);
+        $this->client->getCachedFiles(self::MAGNET);
     }
 
     /**
-     * Helper method to access private properties for testing
+     * Put a mocked strategy behind the facade.
      */
-    private function getClientProperty(Client $client, string $propertyName): mixed
+    private function strategy(): ClientStrategy&MockObject
     {
-        $reflection = new \ReflectionClass($client);
-        $property = $reflection->getProperty($propertyName);
-        $property->setAccessible(true);
+        $strategy = $this->createMock(ClientStrategy::class);
+        $this->client->setClient($strategy);
 
-        return $property->getValue($client);
+        return $strategy;
     }
 
-    /**
-     * Helper method to set private properties for testing
-     */
-    private function setClientProperty(Client $client, string $propertyName, mixed $value): void
+    private function property(string $name): mixed
     {
-        $reflection = new \ReflectionClass($client);
-        $property = $reflection->getProperty($propertyName);
-        $property->setAccessible(true);
-        $property->setValue($client, $value);
+        return (new ReflectionProperty($this->client, $name))->getValue($this->client);
     }
 }

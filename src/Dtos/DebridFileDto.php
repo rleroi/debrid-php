@@ -9,12 +9,18 @@ namespace RLeroi\Debrid\Dtos;
  */
 final class DebridFileDto
 {
+    private const SIZE_UNITS = ['B', 'KB', 'MB', 'GB', 'TB'];
+
+    /**
+     * @param string $path Path of the file inside the torrent
+     * @param int $size Size in bytes
+     * @param array<array-key, mixed> $data Raw file data as returned by the provider
+     */
     public function __construct(
-        public string $path,
-        public int    $size,
-        public array  $data,
-    )
-    {
+        public readonly string $path,
+        public readonly int $size,
+        public readonly array $data,
+    ) {
     }
 
     /**
@@ -38,13 +44,13 @@ final class DebridFileDto
      */
     public function getFormattedSize(): string
     {
-        $units = ['B', 'KB', 'MB', 'GB', 'TB'];
-        $bytes = $this->size;
-
-        for ($i = 0; $bytes >= 1024 && $i < count($units) - 1; $i++) {
+        $bytes = (float) $this->size;
+        $unit = 0;
+        while ($bytes >= 1024 && $unit < count(self::SIZE_UNITS) - 1) {
             $bytes /= 1024;
+            $unit++;
         }
 
-        return round($bytes, 2) . ' ' . $units[$i];
+        return round($bytes, 2) . ' ' . self::SIZE_UNITS[$unit];
     }
 }

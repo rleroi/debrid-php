@@ -4,245 +4,188 @@ declare(strict_types=1);
 
 namespace RLeroi\Debrid\Clients;
 
-use GuzzleHttp\Client;
-use GuzzleHttp\ClientInterface;
-use GuzzleHttp\Exception\GuzzleException;
-use GuzzleHttp\Exception\RequestException;
-use InvalidArgumentException;
-use JsonException;
-use RLeroi\Debrid\Dtos\DebridFileDto;
+use GuzzleHttp\RequestOptions;
+use RLeroi\Debrid\Exceptions\AuthenticationException;
 use RLeroi\Debrid\Exceptions\DebridException;
+use RLeroi\Debrid\Exceptions\InvalidMagnetException;
+use RLeroi\Debrid\Exceptions\RateLimitException;
+use RLeroi\Debrid\Exceptions\TorrentNotFoundException;
+use RLeroi\Debrid\Exceptions\TorrentNotReadyException;
 use RLeroi\Debrid\Mappers\TorBoxMapper;
-use RuntimeException;
+use RLeroi\Debrid\Support\Arr;
+use RLeroi\Debrid\Support\Magnet;
 
-final class TorBoxClient implements ClientStrategy
+/**
+ * @see https://api.torbox.app/docs
+ */
+final class TorBoxClient extends AbstractClient
 {
-    private const API_BASE_URL = 'https://api.torbox.app';
-
-    /** After createtorrent, mylist/file rows can lag briefly behind; retry lookups before failing. */
-    private const MYLIST_LOOKUP_ATTEMPTS = 2;
-
-    private const MYLIST_LOOKUP_DELAY_MICROS = 100_000; // 400ms
-
-    private ?string $token = null;
-    private ClientInterface $httpClient;
-    private TorBoxMapper $mapper;
-
-    public function __construct(?string $token = null, ?ClientInterface $httpClient = null)
-    {
-        $this->httpClient = $httpClient ?? new Client([
-            'base_uri' => self::API_BASE_URL,
-            'timeout' => 30,
-            'headers' => [
-                'Accept' => 'application/json',
-            ],
-        ]);
-
-        $this->mapper = new TorBoxMapper();
-
-        if ($token !== null) {
-            $this->setToken($token);
-        }
-    }
-
-    public function setToken(string $token): void
-    {
-        if (empty($token)) {
-            throw new InvalidArgumentException('Token cannot be empty');
-        }
-
-        $this->token = $token;
-    }
+    private const BASE_URL = 'https://api.torbox.app/v1/api/';
 
     /**
-     * @return DebridFileDto[]
-     * @throws GuzzleException
-     * @throws JsonException
-     * @throws DebridException
+     * Waits (in milliseconds) before each look at a torrent that was just added.
+     *
+     * createtorrent answers before TorBox has attached the cached download to the
+     * account: for a moment mylist reports the torrent without its files. Looking
+     * only once made the first getLink() of a cached torrent fail while a second
+     * call worked, so keep looking for a few seconds instead.
      */
-    public function getCachedFiles(string $magnet): array
-    {
-        $hash = $this->extractHashFromMagnet($magnet);
-        $response = $this->request(
-            'GET',
-            '/v1/api/torrents/checkcached',
-            [
-                'query' => [
-                    'hash' => $hash,
-                    'format' => 'list',
-                    'list_files' => true,
-                ]
-            ],
-        );
+    private const READY_POLL_DELAYS_MS = [0, 300, 600, 1000, 1500, 2000];
 
-        return $this->mapper->mapFiles($response);
-    }
+    /** @var array<string, class-string<DebridException>> */
+    private const ERRORS = [
+        'NO_AUTH' => AuthenticationException::class,
+        'BAD_TOKEN' => AuthenticationException::class,
+        'AUTH_ERROR' => AuthenticationException::class,
+        'PLAN_RESTRICTED_FEATURE' => AuthenticationException::class,
+        'RATE_LIMIT_EXCEEDED' => RateLimitException::class,
+        'DOWNLOAD_NOT_CACHED' => TorrentNotReadyException::class,
+        'ITEM_NOT_FOUND' => TorrentNotFoundException::class,
+        'BOZO_TORRENT' => InvalidMagnetException::class,
+        'INVALID_HASH' => InvalidMagnetException::class,
+    ];
 
-    /**
-     * @throws GuzzleException
-     * @throws JsonException
-     * @throws DebridException
-     */
-    public function isFileCached(string $magnet, string $path): bool
-    {
-        $path = trim(preg_replace('/  +/', ' ', ltrim($path, '/')));
-
-        // Get all cached files and check if the specific path exists
-        $cachedFiles = $this->getCachedFiles($magnet);
-        foreach ($cachedFiles as $file) {
-            if ($file->path === $path) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /**
-     * @throws GuzzleException
-     * @throws JsonException
-     * @throws DebridException
-     */
-    public function getLink(string $magnet, string $path): string
-    {
-        $path = trim(preg_replace('/  +/', ' ', ltrim($path, '/')));
-
-        // create torrent if cached (will only add once)
-        $response = $this->request('POST', '/v1/api/torrents/createtorrent', [
-            'form_params' => [
-                'magnet' => $magnet,
-                'allow_zip' => false,
-                'add_only_if_cached' => true, // false when calling addMagnet()
-            ],
-        ]);
-
-        $torrentId = $response['data']['torrent_id'] ?? null;
-        if (!$torrentId) {
-            throw new DebridException('Failed to create torrent, maybe torrent is not cached?');
-        }
-
-        // get file id from the torrent info (sometimes not populated immediately after createtorrent)
-        $fileId = null;
-        for ($attempt = 1; $attempt <= self::MYLIST_LOOKUP_ATTEMPTS; $attempt++) {
-            $response = $this->request(
-                'GET',
-                '/v1/api/torrents/mylist',
-                [
-                    'query' => [
-                        'bypass_cache' => 'true',
-                        'id' => $torrentId,
-                        'limit' => 1,
-                    ],
-                ],
-            );
-
-            $files = $this->mapper->mapFiles($response);
-            foreach ($files as $file) {
-                if ($file->path !== $path) {
-                    continue;
-                }
-                $candidate = $file->data['id'] ?? null;
-                if ($candidate === null || $candidate === '') {
-                    break;
-                }
-                if (is_numeric((string) $candidate)) {
-                    $fileId = $candidate;
-
-                    break 2;
-                }
-            }
-
-            if ($attempt < self::MYLIST_LOOKUP_ATTEMPTS) {
-                usleep(self::MYLIST_LOOKUP_DELAY_MICROS);
-            }
-        }
-
-        if ($fileId === null) {
-            throw new DebridException("File with path '{$path}' not found in magnet");
-        }
-
-        // get download link from $torrentId and $fileId
-        $response = $this->request(
-            'GET',
-            '/v1/api/torrents/requestdl',
-            [
-                'query' => [
-                    'token' => $this->token, // required for this endpoint
-                    'torrent_id' => $torrentId,
-                    'file_id' => $fileId,
-                    'zip_link' => false,
-                    'redirect' => false,
-                ],
-            ]
-        );
-
-        return $response['data'] ?? '';
-    }
-
-    /**
-     * @throws GuzzleException
-     * @throws JsonException
-     * @throws DebridException
-     */
     public function addMagnet(string $magnet): string
     {
-        // create torrent (will only add once)
-        $response = $this->request('POST', '/v1/api/torrents/createtorrent', [
-            'form_params' => [
-                'magnet' => $magnet,
-                'allow_zip' => false,
-                'add_only_if_cached' => false,
+        $created = $this->createTorrent($magnet, onlyIfCached: false);
+
+        // An uncached torrent can be queued instead of started: it then only has a queue id.
+        return Arr::string($created, 'torrent_id')
+            ?? Arr::string($created, 'queued_id')
+            ?? throw new DebridException('Failed to add magnet: No torrent ID returned');
+    }
+
+    protected function name(): string
+    {
+        return 'TorBox';
+    }
+
+    protected function baseUrl(): string
+    {
+        return self::BASE_URL;
+    }
+
+    protected function authorize(array $options, string $token): array
+    {
+        $options[RequestOptions::HEADERS] = ['Authorization' => 'Bearer ' . $token];
+
+        return $options;
+    }
+
+    protected function failure(int $status, array $data): ?DebridException
+    {
+        // Every TorBox response is an envelope with a "success" flag.
+        if (Arr::get($data, 'success') === true) {
+            return null;
+        }
+
+        $code = Arr::string($data, 'error');
+        $detail = Arr::get($data, 'detail');
+        $message = is_string($detail) ? $detail : (string) json_encode($detail ?? $code);
+
+        return $this->error($message, $status, $code, self::ERRORS[$code ?? ''] ?? null);
+    }
+
+    protected function fetchFiles(string $magnet, string $hash): array
+    {
+        $response = $this->request('GET', 'torrents/checkcached', [
+            RequestOptions::QUERY => [
+                'hash' => $hash,
+                'format' => 'list',
+                'list_files' => 'true',
             ],
         ]);
 
-        return $response['data']['torrent_id'] ?? '';
+        return (new TorBoxMapper())->mapFiles($response);
+    }
+
+    protected function resolveLink(string $magnet, string $hash, string $path): string
+    {
+        // Adds the cached torrent to the account (TorBox only adds it once).
+        $created = $this->createTorrent($magnet, onlyIfCached: true);
+        $torrentId = Arr::int($created, 'torrent_id')
+            ?? throw new TorrentNotReadyException('Failed to create torrent, maybe torrent is not cached?');
+
+        $response = $this->request('GET', 'torrents/requestdl', [
+            RequestOptions::QUERY => [
+                'token' => $this->token(), // this endpoint authenticates through the query string
+                'torrent_id' => $torrentId,
+                'file_id' => $this->findFileId($torrentId, $path),
+                'zip_link' => 'false',
+                'redirect' => 'false',
+            ],
+        ]);
+
+        return Arr::string($response, 'data')
+            ?? throw new DebridException('TorBox did not return a download link');
     }
 
     /**
-     * @throws GuzzleException|JsonException
+     * @return array<array-key, mixed> The created torrent: {torrent_id, hash} or {queued_id, hash}
      * @throws DebridException
      */
-    private function request(string $method, string $uri, array $options = []): array
+    private function createTorrent(string $magnet, bool $onlyIfCached): array
     {
-        if (!$this->token) {
-            throw new RuntimeException('You must set the token before calling this method');
+        $response = $this->request('POST', 'torrents/createtorrent', [
+            RequestOptions::FORM_PARAMS => [
+                'magnet' => Magnet::uri($magnet),
+                'allow_zip' => 'false',
+                'add_only_if_cached' => $onlyIfCached ? 'true' : 'false',
+            ],
+        ]);
+
+        return Arr::array($response, 'data');
+    }
+
+    /**
+     * Wait until the torrent's download is present in the account, then return the id of the requested file.
+     *
+     * @throws DebridException
+     */
+    private function findFileId(int $torrentId, string $path): int
+    {
+        $state = 'unknown';
+        foreach (self::READY_POLL_DELAYS_MS as $delay) {
+            $this->pause($delay);
+
+            $torrent = $this->torrent($torrentId);
+            $state = Arr::string($torrent, 'download_state') ?? $state;
+            $files = (new TorBoxMapper())->mapFiles(['data' => $torrent]);
+            if ($files === [] || !Arr::bool($torrent, 'download_present')) {
+                continue;
+            }
+
+            return Arr::int($this->requireFile($files, $path)->data, 'id')
+                ?? throw new DebridException("TorBox did not return a file id for '{$path}'");
         }
 
-        $mergedOptions = array_merge([
-            'headers' => [
-                'Authorization' => 'Bearer ' . $this->token, // required for all other endpoints
-                'Accept' => 'application/json',
-            ]
-        ], $options);
+        throw new TorrentNotReadyException(
+            "TorBox has not made torrent {$torrentId} available yet (state: {$state}). Try again in a moment.",
+        );
+    }
 
+    /**
+     * The account's torrent, or an empty array while TorBox does not list it yet.
+     *
+     * @return array<array-key, mixed>
+     * @throws DebridException
+     */
+    private function torrent(int $torrentId): array
+    {
         try {
-            $response = $this->httpClient->request($method, $uri, $mergedOptions);
-        } catch(RequestException $e) {
-            throw new DebridException($e->getMessage());
+            $response = $this->request('GET', 'torrents/mylist', [
+                RequestOptions::QUERY => [
+                    'id' => $torrentId,
+                    'bypass_cache' => 'true', // the list is cached server side and would not include a new torrent
+                ],
+            ]);
+        } catch (TorrentNotFoundException) {
+            return [];
         }
 
-        $body = $response->getBody()->getContents();
-        $data = json_decode($body, true, flags: JSON_THROW_ON_ERROR);
+        // With an id TorBox returns the torrent itself, but be lenient towards a one-item list.
+        $data = Arr::array($response, 'data');
 
-        if (!isset($data['success']) || $data['success'] === false) {
-            $error = $data['detail'];
-
-            throw new DebridException($error);
-        }
-
-        return $data;
-    }
-
-    /**
-     * Extract hash from magnet link
-     * @throws DebridException
-     */
-    private function extractHashFromMagnet(string $magnet): string
-    {
-        if (preg_match('/urn:btih:([a-fA-F0-9]{40})/', $magnet, $matches)) {
-            return strtolower($matches[1]);
-        }
-
-        throw new DebridException('Invalid magnet link: Could not extract hash');
+        return array_is_list($data) ? Arr::array($data, 0) : $data;
     }
 }
