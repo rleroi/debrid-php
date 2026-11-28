@@ -4,263 +4,219 @@ declare(strict_types=1);
 
 namespace RLeroi\Debrid\Clients;
 
-use Exception;
-use GuzzleHttp\Client;
-use GuzzleHttp\ClientInterface;
-use GuzzleHttp\Exception\GuzzleException;
-use GuzzleHttp\Exception\RequestException;
-use JsonException;
-use RLeroi\Debrid\Dtos\DebridFileDto;
+use GuzzleHttp\RequestOptions;
+use RLeroi\Debrid\Exceptions\AuthenticationException;
 use RLeroi\Debrid\Exceptions\DebridException;
+use RLeroi\Debrid\Exceptions\RateLimitException;
+use RLeroi\Debrid\Exceptions\TorrentNotFoundException;
+use RLeroi\Debrid\Exceptions\TorrentNotReadyException;
 use RLeroi\Debrid\Mappers\RealDebridMapper;
-use RuntimeException;
+use RLeroi\Debrid\Support\Arr;
+use RLeroi\Debrid\Support\Magnet;
 
-final class RealDebridClient implements ClientStrategy
+/**
+ * Real-Debrid has no cache lookup: a torrent has to be in the account (see
+ * addMagnet()) before its files and links are available.
+ *
+ * @see https://api.real-debrid.com/
+ */
+final class RealDebridClient extends AbstractClient
 {
     private const BASE_URL = 'https://api.real-debrid.com/rest/1.0/';
-    private RealDebridMapper $mapper;
 
-    public function __construct(private ?string $token, private ?ClientInterface $http = null)
-    {
-        $this->http ??= new Client();
-        $this->mapper = new RealDebridMapper();
-    }
+    private const STATUS_DOWNLOADED = 'downloaded';
+    private const STATUS_CONVERTING = 'magnet_conversion';
+    private const STATUS_WAITING_SELECTION = 'waiting_files_selection';
 
-    public function setToken(string $token): void
-    {
-        $this->token = $token;
-    }
+    /** Torrents in these states never finish: they are ignored so the magnet can be added again. */
+    private const FAILED_STATUSES = ['magnet_error', 'error', 'virus', 'dead'];
 
-    /**
-     * @throws GuzzleException|JsonException
-     * @throws DebridException
-     */
-    private function request(string $method, string $uri, array $options = []): array
-    {
-        if (!$this->token) {
-            throw new RuntimeException('You must set the token before calling this method');
-        }
+    /** The torrent list is paginated (default 100 per page); read it in large pages. */
+    private const LIST_PAGE_SIZE = 1000;
+    private const LIST_MAX_PAGES = 10;
 
-        $mergedOptions = array_merge([
-            'base_uri' => self::BASE_URL,
-            'headers' => [
-                'Authorization' => 'Bearer ' . $this->token,
-                'Accept' => 'application/json',
-            ]
-        ], $options);
+    /** Waits (in milliseconds) while a new magnet is being converted, before its files can be selected. */
+    private const CONVERSION_POLL_DELAYS_MS = [0, 500, 1000, 1500];
 
-        try {
-            $response = $this->http->request($method, $uri, $mergedOptions);
-        } catch(RequestException $e) {
-            throw new DebridException($e->getMessage());
-        }
-        $body = $response->getBody()->getContents();
+    /** @var array<int, class-string<DebridException>> Keyed by Real-Debrid's numeric error_code */
+    private const ERRORS = [
+        5 => RateLimitException::class, // Slow down
+        7 => TorrentNotFoundException::class, // Resource not found
+        8 => AuthenticationException::class, // Bad token
+        9 => AuthenticationException::class, // Permission denied
+        14 => AuthenticationException::class, // Account locked
+        15 => AuthenticationException::class, // Account not activated
+        20 => AuthenticationException::class, // Hoster not available for free users
+        34 => RateLimitException::class, // Too many requests
+    ];
 
-        // Handle empty responses (like selectFiles endpoint)
-        if (empty($body)) {
-            // Check for HTTP errors even with empty response
-            if ($response->getStatusCode() >= 400) {
-                throw new DebridException("HTTP {$response->getStatusCode()}: Empty response");
-            }
-            return [];
-        }
-
-        $data = json_decode($body, true, flags: JSON_THROW_ON_ERROR);
-
-        if (isset($data['error'])) {
-            $error = $data['error'];
-
-            // Throw specific exceptions based on error message
-            if (strpos($error, 'Bad token') !== false || strpos($error, 'Unauthorized') !== false) {
-                throw new DebridException('Authentication failed: ' . $error);
-            }
-
-            throw new DebridException($error);
-        }
-
-        return $data;
-    }
-
-    /**
-     * @return DebridFileDto[]
-     * @throws GuzzleException
-     * @throws JsonException
-     * @throws DebridException
-     */
-    public function getCachedFiles(string $magnet): array
-    {
-        $hash = $this->extractHashFromMagnet($magnet);
-
-        // Try to find the torrent in the user's torrent list
-        $response = $this->request('GET', 'torrents');
-        foreach ($response as $torrent) {
-            if (strtolower($torrent['hash'] ?? '') === strtolower($hash)) {
-                // Get torrent info to get the list of files
-                $torrentInfo = $this->request('GET', "torrents/info/{$torrent['id']}");
-
-                if ($torrentInfo['status'] ?? '' === 'downloaded') {
-                    return $this->mapper->mapFiles($torrentInfo);
-                }
-            }
-        }
-
-        // Torrent not added or downloaded
-        return [];
-    }
-
-    /**
-     * @throws GuzzleException
-     * @throws JsonException
-     * @throws DebridException
-     */
-    public function isFileCached(string $magnet, string $path): bool
-    {
-        $normalizedPath = ltrim($path, '/');
-        $cachedFiles = $this->getCachedFiles($magnet);
-        foreach ($cachedFiles as $file) {
-            if (ltrim($file->path, '/') === $normalizedPath) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * @throws GuzzleException
-     * @throws JsonException
-     * @throws DebridException
-     */
-    public function getLink(string $magnet, string $path): string
-    {
-        // Real-Debrid: Find torrent and handle file selection
-        $hash = $this->extractHashFromMagnet($magnet);
-
-        // Try to find the torrent in the user's torrent list
-        $response = $this->request('GET', 'torrents');
-        $torrentId = null;
-
-        foreach ($response as $torrent) {
-            if (strtolower($torrent['hash'] ?? '') === strtolower($hash)) {
-                $torrentId = $torrent['id'];
-                break;
-            }
-        }
-
-        if ($torrentId === null) {
-            throw new DebridException("Torrent is not added. Please add it first using addMagnet().");
-        }
-
-        $torrentInfo = $this->request('GET', "torrents/info/{$torrentId}");
-        $files = $torrentInfo['files'] ?? [];
-        $links = $torrentInfo['links'] ?? [];
-
-        if (empty($links)) {
-            throw new DebridException('No download links available for this torrent');
-        }
-
-        $status = $torrentInfo['status'] ?? '';
-        if ($status !== 'downloaded') {
-            throw new DebridException("Torrent is not ready. Current status: {$status}");
-        }
-
-        // Find the file ID that matches the requested path
-        $targetFileIndex = null;
-        foreach ($files as $file) {
-            $filePath = isset($file['path']) ? ltrim($file['path'], '/') : '';
-            if ($filePath === ltrim($path, '/')) {
-                $targetFileIndex = $file['id'] - 1;
-                break;
-            }
-        }
-
-        if ($targetFileIndex === null) {
-            throw new DebridException("File with path '{$path}' not found in torrent");
-        }
-
-        $restrictedLink = $links[$targetFileIndex] ?? null;
-        if ($restrictedLink === null) {
-            throw new DebridException("File with path '{$path}' not found in torrent");
-        }
-
-        // Unrestrict the link to get the actual download URL
-        $unrestrictedResponse = $this->request('POST', 'unrestrict/link', [
-            'form_params' => [
-                'link' => $restrictedLink,
-            ],
-        ]);
-
-        if (!isset($unrestrictedResponse['download'])) {
-            throw new DebridException('Failed to unrestrict download link');
-        }
-
-        return $unrestrictedResponse['download'];
-    }
-
-    /**
-     * @throws GuzzleException
-     * @throws JsonException
-     * @throws DebridException
-     */
     public function addMagnet(string $magnet): string
     {
-        // Extract hash from magnet link
-        $hash = $this->extractHashFromMagnet($magnet);
+        $torrent = $this->findTorrent(Magnet::hash($magnet));
+        $id = $torrent['id'] ?? $this->createTorrent($magnet);
 
-        // Check if torrent is already added
-        $existingTorrentId = $this->findExistingTorrentByHash($hash);
-        if ($existingTorrentId !== null) {
-            return $existingTorrentId;
+        // A torrent only starts once its files are selected. Also finishes a selection that an earlier call
+        // could not make because the magnet was still being converted.
+        $needsSelection = $torrent === null
+            || in_array($torrent['status'], [self::STATUS_CONVERTING, self::STATUS_WAITING_SELECTION], true);
+        if ($needsSelection) {
+            $this->selectAllFiles($id);
         }
 
-        // Add new magnet
-        $response = $this->request('POST', 'torrents/addMagnet', [
-            'form_params' => [
-                'magnet' => $magnet,
-            ],
-        ]);
+        return $id;
+    }
 
-        if (!isset($response['id'])) {
-            throw new DebridException('Failed to add magnet: No torrent ID returned');
+    protected function name(): string
+    {
+        return 'Real-Debrid';
+    }
+
+    protected function baseUrl(): string
+    {
+        return self::BASE_URL;
+    }
+
+    protected function authorize(array $options, string $token): array
+    {
+        $options[RequestOptions::HEADERS] = ['Authorization' => 'Bearer ' . $token];
+
+        return $options;
+    }
+
+    protected function failure(int $status, array $data): ?DebridException
+    {
+        $message = Arr::string($data, 'error');
+        if ($message === null) {
+            return $status >= 400 ? $this->error('', $status) : null;
         }
 
-        $this->request('POST', 'torrents/selectFiles/' . $response['id'], [
-            'form_params' => [
-                'files' => 'all',
-            ],
+        $code = Arr::int($data, 'error_code');
+
+        return $this->error(
+            $message,
+            $status,
+            $code === null ? null : (string) $code,
+            self::ERRORS[$code ?? 0] ?? null,
+        );
+    }
+
+    protected function fetchFiles(string $magnet, string $hash): array
+    {
+        $torrent = $this->findTorrent($hash)
+            ?? throw new TorrentNotFoundException('Torrent is not added. Please add it first using addMagnet().');
+        $this->assertDownloaded($torrent['status']);
+
+        $info = $this->request('GET', "torrents/info/{$torrent['id']}");
+        $this->assertDownloaded(Arr::string($info, 'status') ?? '');
+
+        return (new RealDebridMapper())->mapFiles($info);
+    }
+
+    protected function resolveLink(string $magnet, string $hash, string $path): string
+    {
+        $file = $this->requireFile($this->files($magnet, $hash), $path);
+        $link = Arr::string($file->data, 'link')
+            ?? throw new DebridException('No download link available for the specified file');
+
+        // Unrestrict the hoster link to get the actual download URL
+        $response = $this->request('POST', 'unrestrict/link', [
+            RequestOptions::FORM_PARAMS => ['link' => $link],
         ]);
 
-        return $response['id'];
+        return Arr::string($response, 'download')
+            ?? throw new DebridException('Failed to unrestrict download link');
     }
 
     /**
-     * Extract hash from magnet link
+     * @throws TorrentNotReadyException
      */
-    private function extractHashFromMagnet(string $magnet): string
+    private function assertDownloaded(string $status): void
     {
-        if (preg_match('/urn:btih:([a-fA-F0-9]{40})/', $magnet, $matches)) {
-            return strtolower($matches[1]);
+        if ($status !== self::STATUS_DOWNLOADED) {
+            throw new TorrentNotReadyException("Torrent is not ready. Current status: {$status}");
         }
-
-        throw new DebridException('Invalid magnet link: Could not extract hash');
     }
 
     /**
-     * Find existing torrent by hash
+     * Find the account's usable torrent for a hash, preferring a downloaded one when it was added more than once.
+     *
+     * @return array{id: string, status: string}|null
+     * @throws DebridException
      */
-    private function findExistingTorrentByHash(string $hash): ?string
+    private function findTorrent(string $hash): ?array
     {
-        try {
-            $torrents = $this->request('GET', 'torrents');
+        $found = null;
+        for ($page = 1; $page <= self::LIST_MAX_PAGES; $page++) {
+            $torrents = Arr::rows($this->request('GET', 'torrents', [
+                RequestOptions::QUERY => ['page' => $page, 'limit' => self::LIST_PAGE_SIZE],
+            ]));
+
             foreach ($torrents as $torrent) {
-                if (isset($torrent['hash']) && strtolower($torrent['hash']) === $hash) {
-                    return $torrent['id'];
+                $id = Arr::string($torrent, 'id');
+                if ($id === null || strtolower(Arr::string($torrent, 'hash') ?? '') !== $hash) {
+                    continue;
                 }
+
+                $status = Arr::string($torrent, 'status') ?? '';
+                if (in_array($status, self::FAILED_STATUSES, true)) {
+                    continue;
+                }
+
+                if ($status === self::STATUS_DOWNLOADED) {
+                    return ['id' => $id, 'status' => $status];
+                }
+
+                $found ??= ['id' => $id, 'status' => $status];
             }
 
-            return null;
-        } catch (Exception $e) {
-            // If we can't get the torrent list, assume it doesn't exist
-            return null;
+            if ($found !== null || count($torrents) < self::LIST_PAGE_SIZE) {
+                break;
+            }
+        }
+
+        return $found;
+    }
+
+    /**
+     * @throws DebridException
+     */
+    private function createTorrent(string $magnet): string
+    {
+        $response = $this->request('POST', 'torrents/addMagnet', [
+            RequestOptions::FORM_PARAMS => ['magnet' => Magnet::uri($magnet)],
+        ]);
+
+        return Arr::string($response, 'id')
+            ?? throw new DebridException('Failed to add magnet: No torrent ID returned');
+    }
+
+    /**
+     * Select every file once Real-Debrid has converted the magnet and knows its files.
+     *
+     * @throws DebridException
+     */
+    private function selectAllFiles(string $torrentId): void
+    {
+        foreach (self::CONVERSION_POLL_DELAYS_MS as $delay) {
+            $this->pause($delay);
+
+            try {
+                $status = Arr::string($this->request('GET', "torrents/info/{$torrentId}"), 'status');
+            } catch (TorrentNotFoundException) {
+                continue; // a torrent is not always visible right after it was added
+            }
+
+            if ($status === self::STATUS_CONVERTING) {
+                continue;
+            }
+
+            if ($status === self::STATUS_WAITING_SELECTION) {
+                $this->request('POST', "torrents/selectFiles/{$torrentId}", [
+                    RequestOptions::FORM_PARAMS => ['files' => 'all'],
+                ]);
+            }
+
+            return;
         }
     }
 }

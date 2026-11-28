@@ -5,28 +5,27 @@ declare(strict_types=1);
 namespace RLeroi\Debrid\Mappers;
 
 use RLeroi\Debrid\Dtos\DebridFileDto;
+use RLeroi\Debrid\Support\Arr;
 
 final class PremiumizeMapper implements MapperInterface
 {
     public function mapFiles(array $response): array
     {
-        if (!isset($response['status']) || $response['status'] !== 'success' || !isset($response['content'])) {
+        if (Arr::string($response, 'status') !== 'success') {
             return [];
         }
 
-        return array_map(fn(array $file): DebridFileDto => $this->mapFile($file), $response['content']);
+        return array_map($this->mapFile(...), Arr::rows($response, 'content'));
     }
 
+    /**
+     * Premiumize file format: {'path': 'Torrent/file', 'size': size, 'link': url, 'stream_link': url}
+     */
     public function mapFile(array $fileData): DebridFileDto
     {
-        // Premiumize file format: {'path': 'filename', 'size': size}
-        $rawPath = $fileData['path'] ?? '';
-
-        $path = $this->stripRootFolder($rawPath);
-
         return new DebridFileDto(
-            path: $path,
-            size: (int)($fileData['size'] ?? 0),
+            path: $this->stripRootFolder(Arr::string($fileData, 'path') ?? ''),
+            size: Arr::int($fileData, 'size') ?? 0,
             data: $fileData,
         );
     }
@@ -37,13 +36,8 @@ final class PremiumizeMapper implements MapperInterface
      */
     private function stripRootFolder(string $path): string
     {
-        // If path contains a slash, it has a root folder
-        if (strpos($path, '/') !== false) {
-            // Split by first slash and return everything after it
-            $parts = explode('/', $path, 2);
-            return $parts[1] ?? $path;
-        }
+        $separator = strpos($path, '/');
 
-        return $path;
+        return $separator === false ? $path : substr($path, $separator + 1);
     }
 }
