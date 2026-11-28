@@ -1,6 +1,6 @@
 # Changelog
 
-This project follows [Semantic Versioning](https://semver.org/). Composer reads the version from the git tag.
+This project follows [Semantic Versioning](https://semver.org/). The version is set in `composer.json` and must match the git tag of the release.
 
 ## 2.0.0
 

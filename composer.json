@@ -1,6 +1,7 @@
 {
   "name": "rleroi/debrid",
   "description": "A PHP library for interacting with multiple debrid services (Real-Debrid, AllDebrid, Premiumize, TorBox, Debrid-Link, EasyDebrid) to download and stream torrent content with a unified API.",
+  "version": "2.0.0",
   "type": "library",
   "license": "MIT",
   "keywords": [
